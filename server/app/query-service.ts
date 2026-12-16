@@ -173,7 +173,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
   }>();
   const alertListCountCache = new Map<string, {
     validUntil: number;
-    promise: Promise<AlertListCounts>;
+    promise: Promise<{ count: number; validUntil: number }>;
   }>();
   const alertListPageWindowCache = new Map<string, {
     validUntil: number;
@@ -437,33 +437,40 @@ async function queryAlertListCounts(
   filteredWhere: SqlWhere,
   filteredIndexHint: '' | 'INDEXED BY idx_alerts_filters',
 ): Promise<AlertListCounts> {
+  // The first parameter is the moving lookback boundary; oldest_created_at governs its expiry.
+  const baseKey = JSON.stringify([baseWhere.toSql(), ...baseWhere.params.slice(1)]);
+  const sameQuery = baseWhere.toSql() === filteredWhere.toSql()
+    && JSON.stringify(baseWhere.params) === JSON.stringify(filteredWhere.params);
+  const basePromise = cachedAlertCount(baseKey, baseWhere);
+  const [base, filtered] = await Promise.all([
+    basePromise,
+    sameQuery ? basePromise : cachedAlertCount(cacheKey, filteredWhere, filteredIndexHint),
+  ]);
+  return {
+    unfilteredTotal: base.count,
+    total: filtered.count,
+    validUntil: Math.min(base.validUntil, filtered.validUntil),
+  };
+}
+
+function cachedAlertCount(
+  cacheKey: string,
+  where: SqlWhere,
+  indexHint: '' | 'INDEXED BY idx_alerts_filters' = '',
+) {
   const now = Date.now();
   const cached = alertListCountCache.get(cacheKey);
   if (cached && cached.validUntil > now) return cached.promise;
   if (cached) alertListCountCache.delete(cacheKey);
 
-  const sameQuery = baseWhere.toSql() === filteredWhere.toSql()
-    && JSON.stringify(baseWhere.params) === JSON.stringify(filteredWhere.params);
-  const basePromise = queryAlertCountAndOldest(baseWhere);
-  const promise = Promise.all([
-    basePromise,
-    sameQuery ? basePromise : queryAlertCountAndOldest(filteredWhere, filteredIndexHint),
-  ]).then(([base, filtered]) => {
-    const oldest = [base.oldestCreatedAt, filtered.oldestCreatedAt]
-      .filter((value): value is string => Boolean(value))
-      .map(Date.parse)
-      .filter(Number.isFinite);
-    const validUntil = oldest.length > 0
-      ? Math.max(Date.now() + 1, Math.min(...oldest) + config.lookbackMs)
+  const promise = queryAlertCountAndOldest(where, indexHint).then(({ count, oldestCreatedAt }) => {
+    const oldest = Date.parse(oldestCreatedAt ?? '');
+    const validUntil = Number.isFinite(oldest)
+      ? Math.max(Date.now() + 1, oldest + config.lookbackMs)
       : Number.POSITIVE_INFINITY;
-    const result = {
-      unfilteredTotal: base.count,
-      total: filtered.count,
-      validUntil,
-    };
     const entry = alertListCountCache.get(cacheKey);
     if (entry?.promise === promise) entry.validUntil = validUntil;
-    return result;
+    return { count, validUntil };
   }).catch((error) => {
     if (alertListCountCache.get(cacheKey)?.promise === promise) {
       alertListCountCache.delete(cacheKey);
